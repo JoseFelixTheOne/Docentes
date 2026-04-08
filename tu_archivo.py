@@ -1,63 +1,92 @@
 import streamlit as st
 import pandas as pd
-import time
+import numpy as np
 
-# 1. Configuración de la página (Título en la pestaña del navegador)
-st.set_page_config(page_title="Data Master Pro", layout="wide")
+# Configuración de la página
+st.set_page_config(page_title="Auditoría Académica", layout="wide")
 
-# 2. Barra lateral (Sidebar) para controles globales
-st.sidebar.header("Configuración")
-color_tema = st.sidebar.color_picker("Elige un color para resaltar", "#00FFAA")
-modo_estricto = st.sidebar.checkbox("Activar limpieza profunda")
+st.title("🧼 Sistema de Auditoría de Docentes")
+st.markdown("""
+Esta herramienta analiza el desempeño docente basándose en el **% de desaprobación**. 
+El umbral de alerta institucional es del **7%**.
+""")
 
-# 3. Títulos y Textos
-st.title("🧼 Dashboard de Limpieza de Datos")
-st.markdown(f"Bienvenido. Esta herramienta usa **Python** para procesar tus CSV. [Color seleccionado: {color_tema}]")
-
-# 4. Carga de Archivos (El corazón de tu app)
-uploaded_file = st.file_uploader("Sube tu archivo CSV aquí", type=["csv"])
+# 1. Carga de Archivo
+uploaded_file = st.file_uploader("Sube tu archivo 'secciones.csv'", type=["csv"])
 
 if uploaded_file is not None:
     # Leer datos
     df = pd.read_csv(uploaded_file)
-    
-    # 5. Layout: Dividir la pantalla en columnas
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("Vista Previa")
-        st.dataframe(df.head(10)) # Tabla interactiva
-        
-    with col2:
-        st.subheader("Estadísticas Rápidas")
-        st.write(f"Filas totales: {df.shape[0]}")
-        st.write(f"Columnas detectadas: {df.shape[1]}")
-        if st.button("Analizar Nulos"):
-            st.warning(f"Tienes {df.isnull().sum().sum()} valores faltantes.")
+    df.columns = df.columns.str.strip() # Limpiar nombres de columnas
 
-    # 6. Widget de Selección
-    columnas = df.columns.tolist()
-    col_a_eliminar = st.multiselect("Selecciona columnas para eliminar", columnas)
+    # 2. Aplicar Filtros Profesionales
+    # Solo cursos finalizados, con docente y con alumnos
+    df = df[df['EstadoCurso'].str.upper() == "FINALIZADO"]
+    df = df[df['Docente'] != "DOCENTE NO ASIGNADO"]
+    df = df[df['Total_de_Estudiantes'] > 0]
+
+    # 3. Procesamiento de Fechas y Año
+    df['FecInicReal'] = pd.to_datetime(df['FecInicReal'], errors='coerce')
+    df['Año'] = df['FecInicReal'].dt.year
+
+    # 4. Cálculo de KPI base
+    df['Pct_Desap_Seccion'] = df['Cantidad_Desaprobados'] / df['Total_de_Estudiantes']
+
+    # 5. Agrupación
+    group_cols = ['Año', 'Docente', 'Ciclo', 'Nivel']
+    resumen = df.groupby(group_cols).agg(
+        N_Secciones      = ('Docente', 'count'),
+        Total_Alumnos    = ('Total_de_Estudiantes', 'sum'),
+        Media_Desapr     = ('Pct_Desap_Seccion', 'mean'),
+        Mediana_Desapr   = ('Pct_Desap_Seccion', 'median')
+    ).reset_index()
+
+    # Cálculos adicionales
+    resumen['Consistencia'] = (resumen['Media_Desapr'] - resumen['Mediana_Desapr']).abs()
+    resumen['Alerta_7%'] = resumen['Mediana_Desapr'] > 0.07
+
+    # --- INTERFAZ DE STREAMLIT ---
     
-    if st.button("🚀 Procesar y Limpiar"):
-        with st.spinner('Limpiando datos...'):
-            time.sleep(1) # Simulando proceso pesado
-            
-            # Lógica de limpieza
-            df_final = df.drop(columns=col_a_eliminar)
-            if modo_estricto:
-                df_final = df_final.dropna()
-                
-            st.success("¡Datos listos!")
-            st.balloons() # Animación festiva
-            
-            # 7. Botón de Descarga
-            csv = df_final.to_csv(index=False).encode('utf-8')
-            st.download_button(
-                label="📥 Descargar CSV Limpio",
-                data=csv,
-                file_name="datos_procesados.csv",
-                mime="text/csv"
-            )
+    # Métricas rápidas
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Docentes Analizados", resumen['Docente'].nunique())
+    col2.metric("Secciones Totales", resumen['N_Secciones'].sum())
+    col3.metric("Casos de Alerta (>7%)", resumen['Alerta_7%'].sum())
+
+    # Filtros visuales en la app
+    st.sidebar.header("Filtros de Vista")
+    filtro_nivel = st.sidebar.multiselect("Filtrar por Nivel", resumen['Nivel'].unique())
+    
+    if filtro_nivel:
+        resumen = resumen[resumen['Nivel'].isin(filtro_nivel)]
+
+    # Mostrar Tabla Principal
+    st.subheader("📊 Reporte Consolidado")
+    
+    # Formatear porcentajes para la vista
+    resumen_vista = resumen.copy()
+    resumen_vista['Mediana_%'] = (resumen_vista['Mediana_Desapr'] * 100).round(2)
+    
+    # Resaltar filas con alerta
+    def highlight_alert(row):
+        return ['background-color: #ffcccc' if row['Alerta_7%'] else '' for _ in row]
+
+    st.dataframe(resumen_vista.style.apply(highlight_alert, axis=1))
+
+    # Botón de Descarga Excel
+    st.subheader("📥 Exportar Resultados")
+    # (Para descargar en Excel en Streamlit se usa un truco con BytesIO)
+    import io
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine='xlsxwriter') as writer:
+        resumen.to_excel(writer, index=False, sheet_name='Auditoria')
+        
+    st.download_button(
+        label="Descargar Reporte en Excel",
+        data=buffer,
+        file_name="Auditoria_Docente.xlsx",
+        mime="application/vnd.ms-excel"
+    )
+
 else:
-    st.info("Esperando que subas un archivo...")
+    st.info("Por favor, sube el archivo CSV para comenzar el análisis.")
